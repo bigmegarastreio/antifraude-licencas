@@ -20,9 +20,22 @@
  *   POST /api/admin/clientes/:id/alternar        -> ativa/desativa
  *   DELETE /api/admin/clientes/:id               -> exclui cliente
  *   (rotas /api/admin/* exigem o cabeçalho X-Admin-Token, obtido no login)
+ *
+ * Loja automática (assinatura pelo site):
+ *   GET  /assinar                                -> página pública de assinatura
+ *   POST /api/assinar  {nome, whatsapp, email, senha, plano}
+ *        -> cria cliente INATIVO + pedido e devolve a URL de pagamento (Mercado Pago)
+ *   POST /api/mp/webhook                         -> notificação do Mercado Pago;
+ *        pagamento aprovado ATIVA o cliente pelo prazo do plano (idempotente)
+ *   GET  /acesso?pedido=<id>                     -> página do cliente após pagar
+ *        (mostra usuário, validade e o download — NUNCA a senha)
+ * Variáveis de ambiente da loja:
+ *   MP_ACCESS_TOKEN  -> Access Token do Mercado Pago do dono (obrigatório p/ cobrar)
+ *   BASE_URL         -> endereço público do servidor (ex.: https://antifraude-licencas.onrender.com)
  */
 
 const http = require('http');
+const https = require('https');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -30,9 +43,61 @@ const path = require('path');
 const PORTA = process.env.PORT || 8090;
 const ARQUIVO_DADOS = path.join(__dirname, 'dados.json');
 
+// ---------------------------------------------------------------- loja automática
+// Preços e prazos ficam AQUI, no servidor — nunca vêm do navegador.
+const PLANOS = {
+  semanal: { rotulo: 'Semanal', nome: 'AntiFraude 99Food — Plano Semanal', preco: 30.00, dias: 7 },
+  mensal: { rotulo: 'Mensal', nome: 'AntiFraude 99Food — Plano Mensal', preco: 70.00, dias: 30 }
+};
+const LINK_DOWNLOAD = 'https://github.com/bigmegarastreio/antifraude-licencas/raw/main/antifraude-cliente-1.5.4.zip';
+const WHATS_SUPORTE = 'https://wa.me/5511965527340';
+
+function mpToken() {
+  return String(process.env.MP_ACCESS_TOKEN || '').trim();
+}
+function basePublica(req) {
+  const fixa = String(process.env.BASE_URL || '').trim().replace(/\/+$/, '');
+  if (fixa) return fixa;
+  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const host = req.headers['x-forwarded-host'] || req.headers.host || ('localhost:' + PORTA);
+  return proto + '://' + host;
+}
+function escaparHTML(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+  ));
+}
+// Chamada à API do Mercado Pago. O token NUNCA é registrado em log.
+function chamarMP(metodo, caminhoMP, corpo) {
+  return new Promise((resolve, reject) => {
+    const dados = corpo ? JSON.stringify(corpo) : null;
+    const cabecalhos = {
+      'Authorization': 'Bearer ' + mpToken(),
+      'Content-Type': 'application/json'
+    };
+    if (dados) cabecalhos['Content-Length'] = Buffer.byteLength(dados);
+    const reqMP = https.request(
+      { hostname: 'api.mercadopago.com', path: caminhoMP, method: metodo, headers: cabecalhos },
+      (resp) => {
+        let bruto = '';
+        resp.on('data', (d) => { bruto += d; });
+        resp.on('end', () => {
+          let json = null;
+          try { json = JSON.parse(bruto); } catch (e) { /* resposta sem JSON */ }
+          resolve({ status: resp.statusCode, json });
+        });
+      }
+    );
+    reqMP.on('error', reject);
+    reqMP.setTimeout(20000, () => reqMP.destroy(new Error('Tempo esgotado ao falar com o Mercado Pago.')));
+    if (dados) reqMP.write(dados);
+    reqMP.end();
+  });
+}
+
 // ---------------------------------------------------------------- banco (JSON)
 function bancoVazio() {
-  return { admin: null, clientes: [] };
+  return { admin: null, clientes: [], pedidos: [] };
 }
 function lerBanco() {
   try {
@@ -40,6 +105,7 @@ function lerBanco() {
     const dados = JSON.parse(bruto);
     if (!dados || typeof dados !== 'object') return bancoVazio();
     if (!Array.isArray(dados.clientes)) dados.clientes = [];
+    if (!Array.isArray(dados.pedidos)) dados.pedidos = [];
     return dados;
   } catch (e) {
     return bancoVazio();
@@ -112,6 +178,7 @@ function clientePublico(cliente) {
     whatsapp: cliente.whatsapp || '',
     usuario: cliente.usuario,
     plano: cliente.plano || 'Mensal',
+    origem: cliente.origem || 'manual',
     criadoEm: cliente.criadoEm,
     venceEm: cliente.venceEm,
     ativo: !!cliente.ativo,
@@ -316,6 +383,7 @@ async function rotaAdminClienteCriar(req, res) {
     usuario,
     salt, hash,
     plano: String(corpo.plano || 'Mensal').trim() || 'Mensal',
+    origem: 'manual',
     criadoEm: agora.toISOString(),
     venceEm: new Date(agora.getTime() + dias * 24 * 60 * 60 * 1000).toISOString(),
     ativo: true,
@@ -393,6 +461,307 @@ async function rotaAdminClienteExcluir(req, res, id) {
   enviarJSON(res, 200, { ok: true });
 }
 
+// ---------------------------------------------------------------- loja automática (páginas e rotas)
+const CSS_LOJA = `
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background: #f2f4f7; color: #1c2733; }
+  header { background: #ea1d2c; color: #fff; padding: 14px 16px; }
+  header h1 { margin: 0; font-size: 17px; }
+  header p { margin: 2px 0 0; font-size: 12px; opacity: .9; }
+  main { max-width: 720px; margin: 0 auto; padding: 14px; }
+  .caixa { background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-bottom: 14px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
+  input { width: 100%; padding: 11px; border: 1px solid #cfd6dd; border-radius: 8px; font-size: 15px; }
+  button, .btn { display: inline-block; border: 0; border-radius: 8px; padding: 12px 16px; font-size: 15px; font-weight: 700; cursor: pointer; text-decoration: none; text-align: center; }
+  .btn-principal { background: #ea1d2c; color: #fff; width: 100%; }
+  .btn-verde { background: #1d9e4b; color: #fff; width: 100%; }
+  .btn-cinza { background: #e7ebef; color: #1c2733; width: 100%; }
+  .erro { background: #fdecec; color: #a11; border-radius: 8px; padding: 10px; font-size: 13px; margin-top: 10px; display: none; }
+  .aviso { background: #fff7e6; border: 1px solid #f0d9a0; border-radius: 8px; padding: 10px; font-size: 13px; }
+  .planos { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 8px 0 4px; }
+  .plano { border: 2px solid #cfd6dd; border-radius: 12px; padding: 12px; cursor: pointer; text-align: center; }
+  .plano.escolhido { border-color: #ea1d2c; background: #fff5f5; }
+  .plano b { display: block; font-size: 15px; }
+  .plano .preco { display: block; font-size: 24px; font-weight: 800; margin: 4px 0; }
+  .plano span { font-size: 12px; color: #5b6b7a; }
+  ol.passos { padding-left: 20px; font-size: 14px; line-height: 1.55; }
+  @media (max-width: 520px) { .planos { grid-template-columns: 1fr; } }
+`;
+
+const ASSINAR_HTML = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assinar — AntiFraude 99Food</title>
+<style>${CSS_LOJA}</style>
+</head>
+<body>
+<header>
+  <h1>🛡️ AntiFraude 99Food</h1>
+  <p>Gestão Próspero · assinatura automática</p>
+</header>
+<main>
+  <div class="caixa">
+    <h2 style="margin-top:0">O que ela faz</h2>
+    <p style="font-size:14px;line-height:1.55">A AntiFraude fica na tela de pedidos da sua 99Food no computador, <b>patrulha Cancelamentos e Pós-vendas a cada ~1 minuto</b> e <b>recusa sozinha</b> os pedidos de reembolso/cancelamento pelo fluxo (Avaliar agora → Recusar reembolso → Próxima → motivo de falta de informação → OK), registrando o valor que a loja ia perder no relatório anti-perda.</p>
+    <p class="aviso"><b>Aviso honesto:</b> quem decide o cancelamento/reembolso é a 99Food. A AntiFraude faz a recusa do jeito certo e na hora, mas <b>não há garantia</b> de que a 99Food aceite todas.</p>
+    <p style="font-size:13px;color:#5b6b7a">Você precisa de um computador com Google Chrome na loja e da tela de pedidos aberta. Não é aplicativo de celular.</p>
+  </div>
+
+  <div class="caixa">
+    <h2 style="margin-top:0">1 · Escolha o plano</h2>
+    <div class="planos">
+      <div class="plano" id="planoSemanal" data-plano="semanal"><b>Semanal</b><span class="preco">R$ 30</span><span>7 dias de uso</span></div>
+      <div class="plano escolhido" id="planoMensal" data-plano="mensal"><b>Mensal</b><span class="preco">R$ 70</span><span>30 dias de uso</span></div>
+    </div>
+
+    <h2>2 · Seus dados</h2>
+    <label for="nome">Nome da loja</label>
+    <input id="nome" placeholder="Ex.: Açaí da Maria" autocomplete="organization">
+    <label for="whats">WhatsApp</label>
+    <input id="whats" inputmode="tel" placeholder="11999998888" autocomplete="tel">
+    <label for="email">E-mail (será o seu usuário na extensão)</label>
+    <input id="email" type="email" placeholder="voce@sualoja.com.br" autocomplete="email">
+    <label for="senha">Senha (a que você vai usar na extensão)</label>
+    <input id="senha" type="password" autocomplete="new-password">
+    <div style="height:12px"></div>
+    <button id="btnPagar" class="btn-principal">Ir para o pagamento →</button>
+    <div id="erroAssinar" class="erro"></div>
+    <p style="font-size:12px;color:#5b6b7a;margin-bottom:0">Pagamento pelo <b>Mercado Pago</b> (Pix ou cartão). Assim que o pagamento aprovar, seu acesso libera sozinho e esta página mostra o download e o passo a passo.</p>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var plano = 'mensal';
+  function $(id) { return document.getElementById(id); }
+  function escolher(p) {
+    plano = p;
+    $('planoSemanal').classList.toggle('escolhido', p === 'semanal');
+    $('planoMensal').classList.toggle('escolhido', p === 'mensal');
+  }
+  $('planoSemanal').addEventListener('click', function () { escolher('semanal'); });
+  $('planoMensal').addEventListener('click', function () { escolher('mensal'); });
+  function mostrarErro(msg) { var e = $('erroAssinar'); e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
+  $('btnPagar').addEventListener('click', function () {
+    mostrarErro('');
+    var corpo = {
+      nome: $('nome').value.trim(),
+      whatsapp: $('whats').value.trim(),
+      email: $('email').value.trim(),
+      senha: $('senha').value,
+      plano: plano
+    };
+    if (!corpo.nome) return mostrarErro('Informe o nome da loja.');
+    if (!corpo.email) return mostrarErro('Informe o e-mail — ele será o seu usuário.');
+    if (!corpo.senha || corpo.senha.length < 4) return mostrarErro('A senha precisa de ao menos 4 caracteres.');
+    var btn = $('btnPagar');
+    btn.disabled = true; btn.textContent = 'Criando a cobrança…';
+    fetch('/api/assinar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corpo) })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (r) {
+        if (r.ok && r.j.urlPagamento) { window.location.href = r.j.urlPagamento; return; }
+        throw new Error(r.j.erro || 'Não consegui criar a cobrança. Tente de novo.');
+      })
+      .catch(function (e) {
+        btn.disabled = false; btn.textContent = 'Ir para o pagamento →';
+        mostrarErro(e.message);
+      });
+  });
+})();
+</script>
+</body>
+</html>`;
+
+function paginaLoja(titulo, corpoHTML, recarregar) {
+  return '<!DOCTYPE html>\n<html lang="pt-BR">\n<head>\n<meta charset="utf-8">\n' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+    (recarregar ? '<meta http-equiv="refresh" content="20">\n' : '') +
+    '<title>' + escaparHTML(titulo) + ' — AntiFraude 99Food</title>\n<style>' + CSS_LOJA + '</style>\n</head>\n<body>\n' +
+    '<header><h1>🛡️ AntiFraude 99Food</h1><p>Gestão Próspero</p></header>\n<main>\n' + corpoHTML + '\n</main>\n</body>\n</html>';
+}
+
+// POST /api/assinar — cria cliente INATIVO + pedido e a cobrança no Mercado Pago.
+async function rotaAssinar(req, res) {
+  const corpo = await lerCorpo(req);
+  const nome = String(corpo.nome || '').trim();
+  const whatsapp = String(corpo.whatsapp || '').trim();
+  const email = String(corpo.email || '').trim().toLowerCase();
+  const senha = String(corpo.senha || '');
+  const planoChave = String(corpo.plano || '').trim().toLowerCase();
+  const plano = PLANOS[planoChave];
+  if (!plano) return enviarJSON(res, 400, { ok: false, erro: 'Escolha um plano: Semanal ou Mensal.' });
+  if (nome.length < 2) return enviarJSON(res, 400, { ok: false, erro: 'Informe o nome da loja.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return enviarJSON(res, 400, { ok: false, erro: 'Informe um e-mail válido — ele será o seu usuário na extensão.' });
+  }
+  if (senha.length < 4) return enviarJSON(res, 400, { ok: false, erro: 'A senha precisa de ao menos 4 caracteres.' });
+  if (!mpToken()) {
+    return enviarJSON(res, 503, { ok: false, erro: 'Pagamento ainda não configurado. Fale com a Gestão Próspero no WhatsApp para assinar.' });
+  }
+  const banco = lerBanco();
+  if (banco.clientes.some((c) => String(c.usuario).toLowerCase() === email)) {
+    return enviarJSON(res, 409, { ok: false, erro: 'Este e-mail já está cadastrado. Se você já é cliente, fale com a Gestão Próspero para renovar.' });
+  }
+  const agora = new Date();
+  const pedido = {
+    id: crypto.randomBytes(12).toString('hex'),
+    clienteId: null,
+    plano: planoChave,
+    valor: plano.preco,
+    dias: plano.dias,
+    criadoEm: agora.toISOString(),
+    status: 'pendente',
+    linkPagamento: '',
+    preferenceId: null,
+    pagamentoId: null,
+    processadoEm: null
+  };
+  // Cria a cobrança no Mercado Pago (Checkout Pro). Preço vem do plano no servidor.
+  const base = basePublica(req);
+  let pref;
+  try {
+    pref = await chamarMP('POST', '/checkout/preferences', {
+      items: [{ title: plano.nome, quantity: 1, unit_price: plano.preco, currency_id: 'BRL' }],
+      payer: { email },
+      external_reference: pedido.id,
+      notification_url: base + '/api/mp/webhook',
+      back_urls: {
+        success: base + '/acesso?pedido=' + pedido.id,
+        pending: base + '/acesso?pedido=' + pedido.id,
+        failure: base + '/acesso?pedido=' + pedido.id
+      },
+      auto_return: 'approved'
+    });
+  } catch (e) {
+    console.error('Erro ao falar com o Mercado Pago:', e.message);
+    return enviarJSON(res, 502, { ok: false, erro: 'Não consegui falar com o Mercado Pago agora. Tente de novo em instantes.' });
+  }
+  const link = pref.json && (pref.json.init_point || pref.json.sandbox_init_point);
+  if (!link) {
+    const detalhe = pref.json && (pref.json.message || pref.json.error)
+      ? String(pref.json.message || pref.json.error) : '';
+    console.error('Mercado Pago recusou a cobrança. HTTP ' + pref.status + (detalhe ? ' — ' + detalhe : ''));
+    return enviarJSON(res, 502, {
+      ok: false,
+      erro: 'O Mercado Pago recusou a cobrança' + (detalhe ? ' (' + detalhe + ')' : '') + '. Confira os dados e tente de novo.'
+    });
+  }
+  // Só grava cliente + pedido depois que a cobrança existe (sem registros órfãos).
+  const { salt, hash } = gerarHash(senha);
+  const cliente = {
+    id: crypto.randomBytes(8).toString('hex'),
+    nome,
+    whatsapp,
+    usuario: email,
+    salt, hash,
+    plano: plano.rotulo,
+    origem: 'site',
+    criadoEm: agora.toISOString(),
+    venceEm: agora.toISOString(), // inativo até o pagamento aprovar
+    ativo: false,
+    usos: []
+  };
+  pedido.clienteId = cliente.id;
+  pedido.linkPagamento = link;
+  pedido.preferenceId = pref.json.id || null;
+  banco.clientes.push(cliente);
+  banco.pedidos.push(pedido);
+  salvarBanco(banco);
+  enviarJSON(res, 200, { ok: true, pedido: pedido.id, urlPagamento: link });
+}
+
+// POST /api/mp/webhook — confirma o pagamento no Mercado Pago e ativa o cliente.
+async function rotaWebhookMP(req, res) {
+  try {
+    const corpo = await lerCorpo(req);
+    const consulta = new URL(req.url, 'http://localhost').searchParams;
+    let pagamentoId = null;
+    if (corpo && corpo.data && corpo.data.id) pagamentoId = String(corpo.data.id);
+    else if (corpo && corpo.id && (corpo.type === 'payment' || corpo.topic === 'payment')) pagamentoId = String(corpo.id);
+    else if (consulta.get('id') && (consulta.get('topic') === 'payment' || consulta.get('type') === 'payment')) {
+      pagamentoId = consulta.get('id');
+    }
+    if (!pagamentoId || !mpToken()) return enviarJSON(res, 200, { ok: true });
+    const pag = await chamarMP('GET', '/v1/payments/' + encodeURIComponent(pagamentoId));
+    if (!pag.json || pag.json.status !== 'approved') return enviarJSON(res, 200, { ok: true });
+    const referencia = String(pag.json.external_reference || '');
+    if (!referencia) return enviarJSON(res, 200, { ok: true });
+    const banco = lerBanco();
+    const pedido = banco.pedidos.find((p) => p.id === referencia);
+    if (!pedido) return enviarJSON(res, 200, { ok: true });
+    if (pedido.status === 'pago' && pedido.processadoEm) {
+      return enviarJSON(res, 200, { ok: true, repetido: true }); // idempotente
+    }
+    const cliente = banco.clientes.find((c) => c.id === pedido.clienteId);
+    if (!cliente) return enviarJSON(res, 200, { ok: true });
+    const plano = PLANOS[pedido.plano] || PLANOS.mensal;
+    const valorPago = Number(pag.json.transaction_amount);
+    if (!isNaN(valorPago) && Math.abs(valorPago - plano.preco) > 0.009) {
+      console.error('Webhook MP: valor pago difere do plano do pedido ' + pedido.id + '. Pedido não ativado.');
+      return enviarJSON(res, 200, { ok: true });
+    }
+    const baseTempo = Math.max(Date.now(), new Date(cliente.venceEm).getTime() || 0);
+    cliente.venceEm = new Date(baseTempo + plano.dias * 24 * 60 * 60 * 1000).toISOString();
+    cliente.ativo = true;
+    pedido.status = 'pago';
+    pedido.pagamentoId = pagamentoId;
+    pedido.processadoEm = new Date().toISOString();
+    salvarBanco(banco);
+    console.log('Pagamento aprovado (pedido ' + pedido.id + '): cliente ' + cliente.usuario + ' ativo até ' + cliente.venceEm + '.');
+  } catch (e) {
+    console.error('Erro no webhook do Mercado Pago:', e.message);
+  }
+  enviarJSON(res, 200, { ok: true });
+}
+
+// GET /acesso?pedido=<id> — página do cliente depois do pagamento. NUNCA mostra a senha.
+function rotaAcesso(req, res, url) {
+  const id = String(url.searchParams.get('pedido') || '');
+  const banco = lerBanco();
+  const pedido = banco.pedidos.find((p) => p.id === id);
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  if (!pedido) {
+    return res.end(paginaLoja('Pedido não encontrado',
+      '<div class="caixa"><h2 style="margin-top:0">Pedido não encontrado</h2>' +
+      '<p style="font-size:14px">Confira o link que você recebeu. Se o problema continuar, fale com a Gestão Próspero no WhatsApp.</p>' +
+      '<a class="btn btn-cinza" href="' + WHATS_SUPORTE + '">WhatsApp da Gestão Próspero</a></div>'));
+  }
+  const cliente = banco.clientes.find((c) => c.id === pedido.clienteId);
+  if (pedido.status === 'pago' && cliente) {
+    const corpo =
+      '<div class="caixa"><h2 style="margin-top:0">✅ Acesso liberado!</h2>' +
+      '<p style="font-size:14px">Loja: <b>' + escaparHTML(cliente.nome) + '</b></p>' +
+      '<p style="font-size:14px">Usuário (e-mail): <b>' + escaparHTML(cliente.usuario) + '</b></p>' +
+      '<p style="font-size:14px">Plano: <b>' + escaparHTML(cliente.plano) + '</b> · válido até <b>' + formatarData(cliente.venceEm) + '</b></p>' +
+      '<p style="font-size:13px;color:#5b6b7a">Senha: a que você criou no cadastro (por segurança, ela não aparece aqui).</p>' +
+      '<a class="btn btn-verde" href="' + LINK_DOWNLOAD + '">⬇️ Baixar a extensão (AntiFraude 1.5.4)</a>' +
+      '<h3>Como instalar e entrar</h3>' +
+      '<ol class="passos">' +
+      '<li>Baixe o arquivo pelo botão acima e <b>extraia</b> a pasta <b>gestao-prospero-antifraude</b>.</li>' +
+      '<li>No Chrome do computador da loja, abra <b>chrome://extensions</b>, ative o <b>Modo do desenvolvedor</b> e clique em <b>Carregar sem compactação</b>, escolhendo a pasta extraída.</li>' +
+      '<li>Abra a <b>tela de pedidos da 99Food</b> e deixe ela aberta.</li>' +
+      '<li>No painel da AntiFraude, entre com seu <b>e-mail e a senha</b> que você criou e toque em <b>Entrar e liberar</b>.</li>' +
+      '<li>Pronto: a patrulha roda sozinha enquanto a tela de pedidos estiver aberta.</li>' +
+      '</ol>' +
+      '<p class="aviso"><b>Aviso honesto:</b> quem decide o cancelamento/reembolso é a 99Food — sem garantia de recusa.</p>' +
+      '<p style="font-size:13px">Dúvidas? <a href="' + WHATS_SUPORTE + '">WhatsApp da Gestão Próspero</a></p></div>';
+    return res.end(paginaLoja('Acesso liberado', corpo));
+  }
+  const botaoPagar = pedido.linkPagamento
+    ? '<a class="btn btn-principal" href="' + escaparHTML(pedido.linkPagamento) + '">Ir para o pagamento →</a>'
+    : '';
+  const corpo =
+    '<div class="caixa"><h2 style="margin-top:0">⏳ Aguardando pagamento</h2>' +
+    '<p style="font-size:14px">Seu pedido do plano <b>' + escaparHTML((PLANOS[pedido.plano] || {}).rotulo || pedido.plano) +
+    '</b> (R$ ' + Number(pedido.valor || 0).toFixed(2).replace('.', ',') + ') ainda não foi confirmado.</p>' +
+    '<p style="font-size:14px">Assim que o Mercado Pago aprovar, esta página mostra seu acesso e o download. Ela se atualiza sozinha a cada 20 segundos.</p>' +
+    botaoPagar +
+    '<p style="font-size:13px;color:#5b6b7a">Já pagou e demorou? Aguarde um instante e atualize a página. Se precisar, fale com a <a href="' + WHATS_SUPORTE + '">Gestão Próspero no WhatsApp</a>.</p></div>';
+  return res.end(paginaLoja('Aguardando pagamento', corpo, true));
+}
+
 // ---------------------------------------------------------------- painel (arquivo painel.txt ao lado, servido em /painel)
 let PAINEL_HTML = '';
 try {
@@ -426,6 +795,14 @@ const servidor = http.createServer(async (req, res) => {
     if (caminho === '/api/login' && req.method === 'POST') return rotaLogin(req, res);
     if (caminho === '/api/verificar' && req.method === 'POST') return rotaVerificar(req, res);
     if (caminho === '/api/uso' && req.method === 'POST') return rotaUso(req, res);
+    // Loja automática
+    if (caminho === '/assinar' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(ASSINAR_HTML);
+    }
+    if (caminho === '/api/assinar' && req.method === 'POST') return rotaAssinar(req, res);
+    if (caminho === '/api/mp/webhook' && req.method === 'POST') return rotaWebhookMP(req, res);
+    if (caminho === '/acesso' && req.method === 'GET') return rotaAcesso(req, res, url);
     // Administrador
     if (caminho === '/api/admin/status' && req.method === 'POST') return rotaAdminStatus(req, res);
     if (caminho === '/api/admin/setup' && req.method === 'POST') return rotaAdminSetup(req, res);

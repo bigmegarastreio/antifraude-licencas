@@ -201,10 +201,11 @@
       var div = document.createElement('div');
       div.className = 'cartao ' + c.status;
       var whats = c.whatsapp ? ' · WhatsApp ' + c.whatsapp : '';
+      var origem = c.origem === 'site' ? ' · Assinou pelo site' : '';
       var ultimo = c.ultimoUso ? fmtData(c.ultimoUso) : 'nunca usou';
       div.innerHTML =
         '<h3>' + escapar(c.nome) + ' <span class="selo ' + c.status + '">' + escapar(c.statusRotulo) + '</span></h3>' +
-        '<p>Usuário: <b>' + escapar(c.usuario) + '</b> · Plano ' + escapar(c.plano) + whats + '</p>' +
+        '<p>Usuário: <b>' + escapar(c.usuario) + '</b> · Plano ' + escapar(c.plano) + whats + origem + '</p>' +
         '<p>Vence em: <b>' + fmtDataCurta(c.venceEm) + '</b>' +
         (c.diasRestantes !== null && c.diasRestantes >= 0 ? ' (faltam ' + c.diasRestantes + ' dia(s))' : '') + '</p>' +
         '<p>Uso: ' + c.totalRodadas + ' rodada(s) · entrou em ' + c.totalEntrou + ' · recusou ' + c.totalRecusou + ' · último uso: ' + ultimo + '</p>' +
