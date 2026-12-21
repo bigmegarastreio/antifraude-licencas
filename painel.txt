@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Painel de Licenças — AntiFraude 99Food</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background: #f2f4f7; color: #1c2733; }
+  header { background: #ea1d2c; color: #fff; padding: 14px 16px; position: sticky; top: 0; z-index: 5; }
+  header h1 { margin: 0; font-size: 17px; }
+  header p { margin: 2px 0 0; font-size: 12px; opacity: .9; }
+  main { max-width: 720px; margin: 0 auto; padding: 14px; }
+  .caixa { background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-bottom: 14px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
+  input, select { width: 100%; padding: 11px; border: 1px solid #cfd6dd; border-radius: 8px; font-size: 15px; }
+  button { border: 0; border-radius: 8px; padding: 11px 14px; font-size: 14px; font-weight: 700; cursor: pointer; }
+  .btn-principal { background: #ea1d2c; color: #fff; width: 100%; }
+  .btn-verde { background: #1d9e4b; color: #fff; }
+  .btn-cinza { background: #e7ebef; color: #1c2733; }
+  .btn-perigo { background: #fff; color: #c02626; border: 1px solid #e5b4b4; }
+  .btn-sair { background: rgba(255,255,255,.2); color: #fff; float: right; padding: 7px 10px; font-size: 12px; }
+  .erro { background: #fdecec; color: #a11; border-radius: 8px; padding: 10px; font-size: 13px; margin-top: 10px; display: none; }
+  .resumo { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }
+  .resumo div { background: #fff; border-radius: 12px; padding: 12px 8px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .resumo b { display: block; font-size: 22px; }
+  .resumo span { font-size: 11px; color: #5b6b7a; }
+  .cartao { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-bottom: 10px; border-left: 6px solid #bbb; }
+  .cartao.ativo { border-left-color: #1d9e4b; }
+  .cartao.vencendo { border-left-color: #e8a100; }
+  .cartao.vencido, .cartao.desativado { border-left-color: #c02626; }
+  .cartao h3 { margin: 0 0 4px; font-size: 16px; }
+  .cartao p { margin: 2px 0; font-size: 13px; color: #42536a; }
+  .selo { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; }
+  .selo.ativo { background: #1d9e4b; } .selo.vencendo { background: #e8a100; }
+  .selo.vencido, .selo.desativado { background: #c02626; }
+  .acoes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .acoes button { flex: 1 1 auto; padding: 9px 8px; font-size: 13px; }
+  .escondido { display: none !important; }
+  .grade2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 520px) { .resumo { grid-template-columns: repeat(2, 1fr); } .grade2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <button id="btnSair" class="btn-sair escondido">Sair</button>
+  <h1>AntiFraude 99Food — Painel de Licenças</h1>
+  <p>Gestão Próspero · quem usa, quem pagou e quem venceu</p>
+</header>
+<main>
+  <!-- LOGIN / PRIMEIRO ACESSO -->
+  <section id="telaAcesso" class="caixa">
+    <h2 id="tituloAcesso" style="margin-top:0">Entrar no painel</h2>
+    <p id="textoAcesso" style="font-size:13px;color:#5b6b7a"></p>
+    <label for="usuario">Usuário</label>
+    <input id="usuario" autocomplete="username">
+    <label for="senha">Senha</label>
+    <input id="senha" type="password" autocomplete="current-password">
+    <div style="height:12px"></div>
+    <button id="btnAcesso" class="btn-principal">Entrar</button>
+    <div id="erroAcesso" class="erro"></div>
+  </section>
+
+  <!-- PAINEL -->
+  <section id="telaPainel" class="escondido">
+    <div class="resumo">
+      <div><b id="rTotal">0</b><span>clientes</span></div>
+      <div><b id="rAtivos">0</b><span>ativos</span></div>
+      <div><b id="rVencendo">0</b><span>vencem em 7 dias</span></div>
+      <div><b id="rFora">0</b><span>vencidos/desativados</span></div>
+    </div>
+
+    <div class="caixa">
+      <h2 style="margin-top:0">Novo cliente</h2>
+      <label for="nNome">Nome / loja</label>
+      <input id="nNome" placeholder="Ex.: Açaí da Maria">
+      <div class="grade2">
+        <div><label for="nWhats">WhatsApp</label><input id="nWhats" inputmode="tel" placeholder="11999998888"></div>
+        <div><label for="nPlano">Plano</label><input id="nPlano" value="Mensal"></div>
+      </div>
+      <div class="grade2">
+        <div><label for="nUsuario">Usuário (login da extensão)</label><input id="nUsuario"></div>
+        <div><label for="nSenha">Senha (login da extensão)</label><input id="nSenha"></div>
+      </div>
+      <label for="nDias">Dias de validade</label>
+      <input id="nDias" type="number" value="30" min="1">
+      <div style="height:12px"></div>
+      <button id="btnNovo" class="btn-principal">Cadastrar cliente</button>
+      <div id="erroNovo" class="erro"></div>
+    </div>
+
+    <div id="listaClientes"></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var token = localStorage.getItem('dofi_admin_token') || '';
+  var temAdmin = false;
+
+  function $(id) { return document.getElementById(id); }
+  function mostrarErro(id, msg) { var e = $(id); e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
+  function fmtData(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    return d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  }
+  function fmtDataCurta(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    return d.toLocaleDateString('pt-BR');
+  }
+  function api(caminho, metodo, corpo) {
+    var op = { method: metodo || 'GET', headers: { 'Content-Type': 'application/json' } };
+    if (token) op.headers['X-Admin-Token'] = token;
+    if (corpo) op.body = JSON.stringify(corpo);
+    return fetch(caminho, op).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error(j.erro || ('Erro ' + r.status));
+        return j;
+      });
+    });
+  }
+
+  // ---------- acesso (login ou criação do administrador)
+  function verificarStatus() {
+    return api('/api/admin/status', 'POST', {}).then(function (j) {
+      temAdmin = !!j.temAdmin;
+      if (!temAdmin) {
+        $('tituloAcesso').textContent = 'Criar acesso do administrador';
+        $('textoAcesso').textContent = 'Primeiro acesso: defina agora o usuário e a senha do SEU painel. Guarde bem — é com eles que você controla todos os clientes.';
+        $('btnAcesso').textContent = 'Criar meu acesso';
+      } else {
+        $('tituloAcesso').textContent = 'Entrar no painel';
+        $('textoAcesso').textContent = '';
+        $('btnAcesso').textContent = 'Entrar';
+      }
+    });
+  }
+
+  $('btnAcesso').addEventListener('click', function () {
+    mostrarErro('erroAcesso', '');
+    var usuario = $('usuario').value.trim();
+    var senha = $('senha').value;
+    var rota = temAdmin ? '/api/admin/login' : '/api/admin/setup';
+    api(rota, 'POST', { usuario: usuario, senha: senha }).then(function (j) {
+      token = j.token;
+      localStorage.setItem('dofi_admin_token', token);
+      abrirPainel();
+    }).catch(function (e) { mostrarErro('erroAcesso', e.message); });
+  });
+
+  $('btnSair').addEventListener('click', function () {
+    token = '';
+    localStorage.removeItem('dofi_admin_token');
+    $('telaPainel').classList.add('escondido');
+    $('telaAcesso').classList.remove('escondido');
+    $('btnSair').classList.add('escondido');
+    verificarStatus();
+  });
+
+  // ---------- painel
+  function abrirPainel() {
+    $('telaAcesso').classList.add('escondido');
+    $('telaPainel').classList.remove('escondido');
+    $('btnSair').classList.remove('escondido');
+    carregarClientes();
+  }
+
+  function carregarClientes() {
+    api('/api/admin/clientes', 'GET').then(function (j) {
+      var r = j.resumo || {};
+      $('rTotal').textContent = r.total || 0;
+      $('rAtivos').textContent = r.ativos || 0;
+      $('rVencendo').textContent = r.vencendo7 || 0;
+      $('rFora').textContent = (r.vencidos || 0) + (r.desativados || 0);
+      desenharClientes(j.clientes || []);
+    }).catch(function (e) {
+      if (/Sessão/.test(e.message)) { $('btnSair').click(); }
+      else alert(e.message);
+    });
+  }
+
+  function escapar(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+
+  function desenharClientes(clientes) {
+    var lista = $('listaClientes');
+    lista.innerHTML = '';
+    if (!clientes.length) {
+      lista.innerHTML = '<div class="caixa">Nenhum cliente cadastrado ainda. Use o formulário acima para cadastrar o primeiro.</div>';
+      return;
+    }
+    clientes.forEach(function (c) {
+      var div = document.createElement('div');
+      div.className = 'cartao ' + c.status;
+      var whats = c.whatsapp ? ' · WhatsApp ' + c.whatsapp : '';
+      var ultimo = c.ultimoUso ? fmtData(c.ultimoUso) : 'nunca usou';
+      div.innerHTML =
+        '<h3>' + escapar(c.nome) + ' <span class="selo ' + c.status + '">' + escapar(c.statusRotulo) + '</span></h3>' +
+        '<p>Usuário: <b>' + escapar(c.usuario) + '</b> · Plano ' + escapar(c.plano) + whats + '</p>' +
+        '<p>Vence em: <b>' + fmtDataCurta(c.venceEm) + '</b>' +
+        (c.diasRestantes !== null && c.diasRestantes >= 0 ? ' (faltam ' + c.diasRestantes + ' dia(s))' : '') + '</p>' +
+        '<p>Uso: ' + c.totalRodadas + ' rodada(s) · entrou em ' + c.totalEntrou + ' · recusou ' + c.totalRecusou + ' · último uso: ' + ultimo + '</p>' +
+        '<div class="acoes">' +
+          '<button class="btn-verde" data-acao="renovar">Renovar +30 dias</button>' +
+          '<button class="btn-cinza" data-acao="alternar">' + (c.ativo ? 'Desativar' : 'Ativar') + '</button>' +
+          '<button class="btn-cinza" data-acao="editar">Editar</button>' +
+          '<button class="btn-perigo" data-acao="excluir">Excluir</button>' +
+        '</div>';
+      div.querySelectorAll('button').forEach(function (b) {
+        b.addEventListener('click', function () { acaoCliente(b.getAttribute('data-acao'), c); });
+      });
+      lista.appendChild(div);
+    });
+  }
+
+  function acaoCliente(acao, c) {
+    if (acao === 'renovar') {
+      api('/api/admin/clientes/' + c.id + '/renovar', 'POST', { dias: 30 })
+        .then(carregarClientes).catch(function (e) { alert(e.message); });
+    } else if (acao === 'alternar') {
+      var verbo = c.ativo ? 'desativar' : 'ativar';
+      if (confirm('Quer ' + verbo + ' o cliente ' + c.nome + '?')) {
+        api('/api/admin/clientes/' + c.id + '/alternar', 'POST', {})
+          .then(carregarClientes).catch(function (e) { alert(e.message); });
+      }
+    } else if (acao === 'excluir') {
+      if (confirm('Excluir o cliente ' + c.nome + '? Essa ação não tem volta.')) {
+        api('/api/admin/clientes/' + c.id, 'DELETE')
+          .then(carregarClientes).catch(function (e) { alert(e.message); });
+      }
+    } else if (acao === 'editar') {
+      var nome = prompt('Nome / loja:', c.nome);
+      if (nome === null) return;
+      var whats = prompt('WhatsApp:', c.whatsapp || '');
+      if (whats === null) return;
+      var plano = prompt('Plano:', c.plano || 'Mensal');
+      if (plano === null) return;
+      var senha = prompt('Nova senha (deixe vazio para manter a atual):', '');
+      if (senha === null) return;
+      var corpo = { nome: nome, whatsapp: whats, plano: plano };
+      if (senha) corpo.senha = senha;
+      api('/api/admin/clientes/' + c.id, 'PUT', corpo)
+        .then(carregarClientes).catch(function (e) { alert(e.message); });
+    }
+  }
+
+  $('btnNovo').addEventListener('click', function () {
+    mostrarErro('erroNovo', '');
+    var corpo = {
+      nome: $('nNome').value.trim(),
+      whatsapp: $('nWhats').value.trim(),
+      plano: $('nPlano').value.trim() || 'Mensal',
+      usuario: $('nUsuario').value.trim(),
+      senha: $('nSenha').value,
+      dias: parseInt($('nDias').value, 10) || 30
+    };
+    api('/api/admin/clientes', 'POST', corpo).then(function () {
+      $('nNome').value = ''; $('nWhats').value = ''; $('nUsuario').value = ''; $('nSenha').value = '';
+      carregarClientes();
+      alert('Cliente cadastrado! Passe para ele o usuário e a senha criados — é com eles que ele entra na extensão.');
+    }).catch(function (e) { mostrarErro('erroNovo', e.message); });
+  });
+
+  // ---------- início
+  if (token) {
+    api('/api/admin/clientes', 'GET').then(function () { abrirPainel(); })
+      .catch(function () { token = ''; localStorage.removeItem('dofi_admin_token'); verificarStatus(); });
+  } else {
+    verificarStatus();
+  }
+})();
+</script>
+</body>
+</html>

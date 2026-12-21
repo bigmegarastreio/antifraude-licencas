@@ -1,0 +1,12 @@
+{
+  "name": "antifraude-licencas",
+  "version": "1.0.0",
+  "description": "Servidor de licencas da AntiFraude 99Food (Gestao Prospero)",
+  "main": "servidor.js",
+  "scripts": {
+    "start": "node servidor.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
