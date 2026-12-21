@@ -46,7 +46,6 @@ const ARQUIVO_DADOS = path.join(__dirname, 'dados.json');
 // ---------------------------------------------------------------- loja automática
 // Preços e prazos ficam AQUI, no servidor — nunca vêm do navegador.
 const PLANOS = {
-  semanal: { rotulo: 'Semanal', nome: 'AntiFraude 99Food — Plano Semanal', preco: 30.00, dias: 7 },
   mensal: { rotulo: 'Mensal', nome: 'AntiFraude 99Food — Plano Mensal', preco: 49.99, dias: 30 }
 };
 const LINK_DOWNLOAD = 'https://github.com/bigmegarastreio/antifraude-licencas/raw/main/antifraude-cliente-1.5.4.zip';
@@ -510,9 +509,8 @@ const ASSINAR_HTML = `<!DOCTYPE html>
   </div>
 
   <div class="caixa">
-    <h2 style="margin-top:0">1 · Escolha o plano</h2>
+    <h2 style="margin-top:0">1 · Plano único</h2>
     <div class="planos">
-      <div class="plano" id="planoSemanal" data-plano="semanal"><b>Semanal</b><span class="preco">R$ 30</span><span>7 dias de uso</span></div>
       <div class="plano escolhido" id="planoMensal" data-plano="mensal"><b>Mensal</b><span class="preco">R$ 49,99</span><span>30 dias de uso</span></div>
     </div>
 
@@ -538,10 +536,8 @@ const ASSINAR_HTML = `<!DOCTYPE html>
   function $(id) { return document.getElementById(id); }
   function escolher(p) {
     plano = p;
-    $('planoSemanal').classList.toggle('escolhido', p === 'semanal');
     $('planoMensal').classList.toggle('escolhido', p === 'mensal');
   }
-  $('planoSemanal').addEventListener('click', function () { escolher('semanal'); });
   $('planoMensal').addEventListener('click', function () { escolher('mensal'); });
   function mostrarErro(msg) { var e = $('erroAssinar'); e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
   $('btnPagar').addEventListener('click', function () {
@@ -591,7 +587,7 @@ async function rotaAssinar(req, res) {
   const senha = String(corpo.senha || '');
   const planoChave = String(corpo.plano || '').trim().toLowerCase();
   const plano = PLANOS[planoChave];
-  if (!plano) return enviarJSON(res, 400, { ok: false, erro: 'Escolha um plano: Semanal ou Mensal.' });
+  if (!plano) return enviarJSON(res, 400, { ok: false, erro: 'Escolha o plano Mensal.' });
   if (nome.length < 2) return enviarJSON(res, 400, { ok: false, erro: 'Informe o nome da loja.' });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
     return enviarJSON(res, 400, { ok: false, erro: 'Informe um e-mail válido — ele será o seu usuário na extensão.' });
