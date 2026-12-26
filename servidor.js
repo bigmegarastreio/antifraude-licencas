@@ -30,13 +30,17 @@
  *   (rotas /api/admin/* exigem o cabeçalho X-Admin-Token, obtido no login)
  *
  * Loja automática (assinatura pelo site):
- *   GET  /assinar                                -> página pública de assinatura
- *   POST /api/assinar  {nome, whatsapp, email, senha, plano}
- *        -> cria cliente INATIVO + pedido e devolve a URL de pagamento (Mercado Pago)
+ *   GET  /assinar                                -> página pública de assinatura (AntiFraude)
+ *   GET  /assinar-responde-avaliacoes            -> página pública de assinatura (Responde Avaliações)
+ *   POST /api/assinar  {nome, whatsapp, email, senha, plano, produto?}
+ *        -> cria cliente INATIVO + pedido e devolve a URL de pagamento (Mercado Pago).
+ *           Sem "produto" = antifraude (página antiga); com produto:
+ *           "responde-avaliacoes" a cobrança e a licença são do Responde Avaliações.
  *   POST /api/mp/webhook                         -> notificação do Mercado Pago;
- *        pagamento aprovado ATIVA o cliente pelo prazo do plano (idempotente)
+ *        pagamento aprovado ATIVA o cliente pelo prazo do plano DO PRODUTO
+ *        do pedido (idempotente)
  *   GET  /acesso?pedido=<id>                     -> página do cliente após pagar
- *        (mostra usuário, validade e o download — NUNCA a senha)
+ *        (mostra usuário, validade e o download DO PRODUTO — NUNCA a senha)
  * Variáveis de ambiente da loja:
  *   MP_ACCESS_TOKEN  -> Access Token do Mercado Pago do dono (obrigatório p/ cobrar)
  *   BASE_URL         -> endereço público do servidor (ex.: https://antifraude-licencas.onrender.com)
@@ -63,9 +67,8 @@ const WHATS_SUPORTE = 'https://wa.me/5511965527340';
 // Catálogo de produtos vendidos pela Gestão Próspero. O preço do plano
 // Mensal de cada produto fica registrado AQUI (definido pelo Leonardo):
 //   antifraude          -> Mensal R$ 49,99 / 30 dias (loja automática ativa)
-//   responde-avaliacoes -> Mensal R$ 29,99 / 30 dias (só cadastro manual
-//                          no painel por enquanto — a loja automática
-//                          atual é exclusiva da AntiFraude)
+//   responde-avaliacoes -> Mensal R$ 29,99 / 30 dias (loja automática ativa
+//                          em /assinar-responde-avaliacoes)
 const PRODUTOS = {
   'antifraude': { rotulo: 'AntiFraude 99Food', planoMensal: { rotulo: 'Mensal', preco: 49.99, dias: 30 } },
   'responde-avaliacoes': { rotulo: 'Responde Avaliações 99Food', planoMensal: { rotulo: 'Mensal', preco: 29.99, dias: 30 } }
@@ -84,6 +87,26 @@ function produtoDaRequisicao(corpo) {
 }
 function rotuloProduto(chave) {
   return (PRODUTOS[chave] || PRODUTOS[PRODUTO_PADRAO]).rotulo;
+}
+
+// Download da extensão de cada produto (mostrado na página /acesso).
+const LINKS_DOWNLOAD = {
+  'antifraude': LINK_DOWNLOAD,
+  'responde-avaliacoes': 'https://raw.githubusercontent.com/bigmegarastreio/antifraude-licencas/main/responde-avaliacoes-cliente-1.0.5.zip'
+};
+// Plano de compra da loja automática de um produto: chave, rótulo, nome da
+// cobrança no Mercado Pago, preço e dias — tudo sai do catálogo PRODUTOS
+// (o preço NUNCA vem do navegador). Para a AntiFraude o resultado é
+// idêntico ao PLANOS.mensal de sempre.
+function planoDaCompra(produto) {
+  const p = PRODUTOS[produto] || PRODUTOS[PRODUTO_PADRAO];
+  return {
+    chave: 'mensal',
+    rotulo: p.planoMensal.rotulo,
+    nome: p.rotulo + ' — Plano ' + p.planoMensal.rotulo,
+    preco: p.planoMensal.preco,
+    dias: p.planoMensal.dias
+  };
 }
 
 function mpToken() {
@@ -651,15 +674,99 @@ const ASSINAR_HTML = `<!DOCTYPE html>
 </body>
 </html>`;
 
-function paginaLoja(titulo, corpoHTML, recarregar) {
+const ASSINAR_RESPONDE_HTML = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assinar — Responde Avaliações 99Food</title>
+<style>${CSS_LOJA}</style>
+</head>
+<body>
+<header>
+  <h1>⭐ Responde Avaliações 99Food</h1>
+  <p>Gestão Próspero · assinatura automática</p>
+</header>
+<main>
+  <div class="caixa">
+    <h2 style="margin-top:0">O que ela faz</h2>
+    <p style="font-size:14px;line-height:1.55">O Responde Avaliações fica na página de <b>avaliações dos clientes</b> da sua 99Food no computador e <b>responde sozinho</b> as avaliações que estão aguardando resposta, página por página, até zerar a fila — com textos variados, no nome da sua loja. Você escolhe o modo <b>Automático</b> (ele responde tudo sozinho) ou <b>Revisar</b> (você aprova cada resposta antes de enviar). Ele <b>nunca contesta</b> avaliação.</p>
+    <p class="aviso"><b>Aviso honesto:</b> as respostas são <b>públicas</b> e saem no nome da sua loja. Avaliação só pode ser respondida dentro do prazo da 99Food (cerca de 7 dias) — avaliação antiga sem resposta não entra na fila.</p>
+    <p style="font-size:13px;color:#5b6b7a">Você precisa de um computador com Google Chrome na loja e da página de avaliações aberta. Não é aplicativo de celular.</p>
+  </div>
+
+  <div class="caixa">
+    <h2 style="margin-top:0">1 · Plano único</h2>
+    <div class="planos">
+      <div class="plano escolhido" id="planoMensal" data-plano="mensal"><b>Mensal</b><span class="preco">R$ 29,99</span><span>30 dias de uso</span></div>
+    </div>
+
+    <h2>2 · Seus dados</h2>
+    <label for="nome">Nome da loja</label>
+    <input id="nome" placeholder="Ex.: Açaí da Maria" autocomplete="organization">
+    <label for="whats">WhatsApp</label>
+    <input id="whats" inputmode="tel" placeholder="11999998888" autocomplete="tel">
+    <label for="email">E-mail (será o seu usuário na extensão)</label>
+    <input id="email" type="email" placeholder="voce@sualoja.com.br" autocomplete="email">
+    <label for="senha">Senha (a que você vai usar na extensão)</label>
+    <input id="senha" type="password" autocomplete="new-password">
+    <div style="height:12px"></div>
+    <button id="btnPagar" class="btn-principal">Ir para o pagamento →</button>
+    <div id="erroAssinar" class="erro"></div>
+    <p style="font-size:12px;color:#5b6b7a;margin-bottom:0">Pagamento pelo <b>Mercado Pago</b> (Pix ou cartão). Assim que o pagamento aprovar, seu acesso libera sozinho e esta página mostra o download e o passo a passo.</p>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var plano = 'mensal';
+  function $(id) { return document.getElementById(id); }
+  function mostrarErro(msg) { var e = $('erroAssinar'); e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
+  $('btnPagar').addEventListener('click', function () {
+    mostrarErro('');
+    var corpo = {
+      nome: $('nome').value.trim(),
+      whatsapp: $('whats').value.trim(),
+      email: $('email').value.trim(),
+      senha: $('senha').value,
+      plano: plano,
+      produto: 'responde-avaliacoes'
+    };
+    if (!corpo.nome) return mostrarErro('Informe o nome da loja.');
+    if (!corpo.email) return mostrarErro('Informe o e-mail — ele será o seu usuário.');
+    if (!corpo.senha || corpo.senha.length < 4) return mostrarErro('A senha precisa de ao menos 4 caracteres.');
+    var btn = $('btnPagar');
+    btn.disabled = true; btn.textContent = 'Criando a cobrança…';
+    fetch('/api/assinar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corpo) })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (r) {
+        if (r.ok && r.j.urlPagamento) { window.location.href = r.j.urlPagamento; return; }
+        throw new Error(r.j.erro || 'Não consegui criar a cobrança. Tente de novo.');
+      })
+      .catch(function (e) {
+        btn.disabled = false; btn.textContent = 'Ir para o pagamento →';
+        mostrarErro(e.message);
+      });
+  });
+})();
+</script>
+</body>
+</html>`;
+
+function paginaLoja(titulo, corpoHTML, recarregar, produtoChave) {
+  const marca = produtoChave === 'responde-avaliacoes'
+    ? '⭐ Responde Avaliações 99Food' : '🛡️ AntiFraude 99Food';
   return '<!DOCTYPE html>\n<html lang="pt-BR">\n<head>\n<meta charset="utf-8">\n' +
     '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
     (recarregar ? '<meta http-equiv="refresh" content="20">\n' : '') +
-    '<title>' + escaparHTML(titulo) + ' — AntiFraude 99Food</title>\n<style>' + CSS_LOJA + '</style>\n</head>\n<body>\n' +
-    '<header><h1>🛡️ AntiFraude 99Food</h1><p>Gestão Próspero</p></header>\n<main>\n' + corpoHTML + '\n</main>\n</body>\n</html>';
+    '<title>' + escaparHTML(titulo) + ' — ' + marca + '</title>\n<style>' + CSS_LOJA + '</style>\n</head>\n<body>\n' +
+    '<header><h1>' + marca + '</h1><p>Gestão Próspero</p></header>\n<main>\n' + corpoHTML + '\n</main>\n</body>\n</html>';
 }
 
 // POST /api/assinar — cria cliente INATIVO + pedido e a cobrança no Mercado Pago.
+// O produto vem do corpo: sem "produto" = antifraude (página antiga, fluxo
+// idêntico ao de sempre); "responde-avaliacoes" cobra R$ 29,99 e a licença
+// criada é desse produto. Preço/dias SEMPRE do catálogo PRODUTOS.
 async function rotaAssinar(req, res) {
   const corpo = await lerCorpo(req);
   const nome = String(corpo.nome || '').trim();
@@ -667,8 +774,11 @@ async function rotaAssinar(req, res) {
   const email = String(corpo.email || '').trim().toLowerCase();
   const senha = String(corpo.senha || '');
   const planoChave = String(corpo.plano || '').trim().toLowerCase();
-  const plano = PLANOS[planoChave];
-  if (!plano) return enviarJSON(res, 400, { ok: false, erro: 'Escolha o plano Mensal.' });
+  if (!PLANOS[planoChave]) return enviarJSON(res, 400, { ok: false, erro: 'Escolha o plano Mensal.' });
+  const produtoBruto = String(corpo.produto || '').trim().toLowerCase();
+  const produto = produtoBruto ? produtoValido(produtoBruto) : PRODUTO_PADRAO;
+  if (!produto) return enviarJSON(res, 400, { ok: false, erro: 'Produto inválido.' });
+  const plano = planoDaCompra(produto);
   if (nome.length < 2) return enviarJSON(res, 400, { ok: false, erro: 'Informe o nome da loja.' });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
     return enviarJSON(res, 400, { ok: false, erro: 'Informe um e-mail válido — ele será o seu usuário na extensão.' });
@@ -678,13 +788,14 @@ async function rotaAssinar(req, res) {
     return enviarJSON(res, 503, { ok: false, erro: 'Pagamento ainda não configurado. Fale com a Gestão Próspero no WhatsApp para assinar.' });
   }
   const banco = lerBanco();
-  if (banco.clientes.some((c) => String(c.usuario).toLowerCase() === email && produtoDoCliente(c) === 'antifraude')) {
+  if (banco.clientes.some((c) => String(c.usuario).toLowerCase() === email && produtoDoCliente(c) === produto)) {
     return enviarJSON(res, 409, { ok: false, erro: 'Este e-mail já está cadastrado. Se você já é cliente, fale com a Gestão Próspero para renovar.' });
   }
   const agora = new Date();
   const pedido = {
     id: crypto.randomBytes(12).toString('hex'),
     clienteId: null,
+    produto,
     plano: planoChave,
     valor: plano.preco,
     dias: plano.dias,
@@ -703,6 +814,7 @@ async function rotaAssinar(req, res) {
       items: [{ title: plano.nome, quantity: 1, unit_price: plano.preco, currency_id: 'BRL' }],
       payer: { email },
       external_reference: pedido.id,
+      metadata: { produto, pedido_id: pedido.id },
       notification_url: base + '/api/mp/webhook',
       back_urls: {
         success: base + '/acesso?pedido=' + pedido.id,
@@ -732,7 +844,7 @@ async function rotaAssinar(req, res) {
     nome,
     whatsapp,
     usuario: email,
-    produto: 'antifraude', // a loja automática atual é só da AntiFraude
+    produto, // a licença criada é a do produto comprado nesta página
     salt, hash,
     plano: plano.rotulo,
     origem: 'site',
@@ -774,7 +886,14 @@ async function rotaWebhookMP(req, res) {
     }
     const cliente = banco.clientes.find((c) => c.id === pedido.clienteId);
     if (!cliente) return enviarJSON(res, 200, { ok: true });
-    const plano = PLANOS[pedido.plano] || PLANOS.mensal;
+    // O plano (preço/dias) é o do PRODUTO do pedido. Pedidos antigos, sem o
+    // campo produto, seguem pelo PLANOS de sempre (AntiFraude).
+    const produtoPedido = produtoValido(pedido.produto);
+    if (produtoPedido && produtoDoCliente(cliente) !== produtoPedido) {
+      console.error('Webhook MP: produto do pedido ' + pedido.id + ' difere do produto do cliente. Pedido não ativado.');
+      return enviarJSON(res, 200, { ok: true });
+    }
+    const plano = produtoPedido ? planoDaCompra(produtoPedido) : (PLANOS[pedido.plano] || PLANOS.mensal);
     const valorPago = Number(pag.json.transaction_amount);
     if (!isNaN(valorPago) && Math.abs(valorPago - plano.preco) > 0.009) {
       console.error('Webhook MP: valor pago difere do plano do pedido ' + pedido.id + '. Pedido não ativado.');
@@ -807,37 +926,59 @@ function rotaAcesso(req, res, url) {
       '<a class="btn btn-cinza" href="' + WHATS_SUPORTE + '">WhatsApp da Gestão Próspero</a></div>'));
   }
   const cliente = banco.clientes.find((c) => c.id === pedido.clienteId);
+  // Produto desta compra: o do pedido (compras novas) ou o do cliente.
+  const produto = produtoValido(pedido.produto) || (cliente ? produtoDoCliente(cliente) : PRODUTO_PADRAO);
   if (pedido.status === 'pago' && cliente) {
-    const corpo =
+    const cabeca =
       '<div class="caixa"><h2 style="margin-top:0">✅ Acesso liberado!</h2>' +
+      '<p style="font-size:14px">Produto: <b>' + escaparHTML(rotuloProduto(produto)) + '</b></p>' +
       '<p style="font-size:14px">Loja: <b>' + escaparHTML(cliente.nome) + '</b></p>' +
       '<p style="font-size:14px">Usuário (e-mail): <b>' + escaparHTML(cliente.usuario) + '</b></p>' +
       '<p style="font-size:14px">Plano: <b>' + escaparHTML(cliente.plano) + '</b> · válido até <b>' + formatarData(cliente.venceEm) + '</b></p>' +
-      '<p style="font-size:13px;color:#5b6b7a">Senha: a que você criou no cadastro (por segurança, ela não aparece aqui).</p>' +
-      '<a class="btn btn-verde" href="' + LINK_DOWNLOAD + '">⬇️ Baixar a extensão (AntiFraude 1.5.4)</a>' +
-      '<h3>Como instalar e entrar</h3>' +
-      '<ol class="passos">' +
-      '<li>Baixe o arquivo pelo botão acima e <b>extraia</b> a pasta <b>gestao-prospero-antifraude</b>.</li>' +
-      '<li>No Chrome do computador da loja, abra <b>chrome://extensions</b>, ative o <b>Modo do desenvolvedor</b> e clique em <b>Carregar sem compactação</b>, escolhendo a pasta extraída.</li>' +
-      '<li>Abra a <b>tela de pedidos da 99Food</b> e deixe ela aberta.</li>' +
-      '<li>No painel da AntiFraude, entre com seu <b>e-mail e a senha</b> que você criou e toque em <b>Entrar e liberar</b>.</li>' +
-      '<li>Pronto: a patrulha roda sozinha enquanto a tela de pedidos estiver aberta.</li>' +
-      '</ol>' +
-      '<p class="aviso"><b>Aviso honesto:</b> quem decide o cancelamento/reembolso é a 99Food — sem garantia de recusa.</p>' +
-      '<p style="font-size:13px">Dúvidas? <a href="' + WHATS_SUPORTE + '">WhatsApp da Gestão Próspero</a></p></div>';
-    return res.end(paginaLoja('Acesso liberado', corpo));
+      '<p style="font-size:13px;color:#5b6b7a">Senha: a que você criou no cadastro (por segurança, ela não aparece aqui).</p>';
+    let corpo;
+    if (produto === 'responde-avaliacoes') {
+      corpo = cabeca +
+        '<a class="btn btn-verde" href="' + LINKS_DOWNLOAD['responde-avaliacoes'] + '">⬇️ Baixar a extensão (Responde Avaliações 1.0.5)</a>' +
+        '<h3>Como instalar e entrar</h3>' +
+        '<ol class="passos">' +
+        '<li>Baixe o arquivo pelo botão acima e <b>extraia</b> a pasta <b>responde-avaliacoes</b>.</li>' +
+        '<li>No Chrome do computador da loja, abra <b>chrome://extensions</b>, ative o <b>Modo do desenvolvedor</b> e clique em <b>Carregar sem compactação</b>, escolhendo a pasta extraída.</li>' +
+        '<li>Abra a <b>página de avaliações dos clientes</b> da sua loja na 99Food e deixe ela aberta.</li>' +
+        '<li>No painel da extensão, entre com seu <b>e-mail e a senha</b> que você criou.</li>' +
+        '<li>Pronto: ele responde as avaliações que estão aguardando resposta, página por página, até zerar a fila.</li>' +
+        '</ol>' +
+        '<p class="aviso"><b>Aviso honesto:</b> as respostas são públicas e saem no nome da sua loja.</p>' +
+        '<p style="font-size:13px">Dúvidas? <a href="' + WHATS_SUPORTE + '">WhatsApp da Gestão Próspero</a></p></div>';
+    } else {
+      corpo = cabeca +
+        '<a class="btn btn-verde" href="' + LINK_DOWNLOAD + '">⬇️ Baixar a extensão (AntiFraude 1.5.4)</a>' +
+        '<h3>Como instalar e entrar</h3>' +
+        '<ol class="passos">' +
+        '<li>Baixe o arquivo pelo botão acima e <b>extraia</b> a pasta <b>gestao-prospero-antifraude</b>.</li>' +
+        '<li>No Chrome do computador da loja, abra <b>chrome://extensions</b>, ative o <b>Modo do desenvolvedor</b> e clique em <b>Carregar sem compactação</b>, escolhendo a pasta extraída.</li>' +
+        '<li>Abra a <b>tela de pedidos da 99Food</b> e deixe ela aberta.</li>' +
+        '<li>No painel da AntiFraude, entre com seu <b>e-mail e a senha</b> que você criou e toque em <b>Entrar e liberar</b>.</li>' +
+        '<li>Pronto: a patrulha roda sozinha enquanto a tela de pedidos estiver aberta.</li>' +
+        '</ol>' +
+        '<p class="aviso"><b>Aviso honesto:</b> quem decide o cancelamento/reembolso é a 99Food — sem garantia de recusa.</p>' +
+        '<p style="font-size:13px">Dúvidas? <a href="' + WHATS_SUPORTE + '">WhatsApp da Gestão Próspero</a></p></div>';
+    }
+    return res.end(paginaLoja('Acesso liberado', corpo, false, produto));
   }
   const botaoPagar = pedido.linkPagamento
     ? '<a class="btn btn-principal" href="' + escaparHTML(pedido.linkPagamento) + '">Ir para o pagamento →</a>'
     : '';
+  const rotuloPlanoPendente = produtoValido(pedido.produto)
+    ? planoDaCompra(pedido.produto).rotulo : ((PLANOS[pedido.plano] || {}).rotulo || pedido.plano);
   const corpo =
     '<div class="caixa"><h2 style="margin-top:0">⏳ Aguardando pagamento</h2>' +
-    '<p style="font-size:14px">Seu pedido do plano <b>' + escaparHTML((PLANOS[pedido.plano] || {}).rotulo || pedido.plano) +
+    '<p style="font-size:14px">Seu pedido do plano <b>' + escaparHTML(rotuloPlanoPendente) +
     '</b> (R$ ' + Number(pedido.valor || 0).toFixed(2).replace('.', ',') + ') ainda não foi confirmado.</p>' +
     '<p style="font-size:14px">Assim que o Mercado Pago aprovar, esta página mostra seu acesso e o download. Ela se atualiza sozinha a cada 20 segundos.</p>' +
     botaoPagar +
     '<p style="font-size:13px;color:#5b6b7a">Já pagou e demorou? Aguarde um instante e atualize a página. Se precisar, fale com a <a href="' + WHATS_SUPORTE + '">Gestão Próspero no WhatsApp</a>.</p></div>';
-  return res.end(paginaLoja('Aguardando pagamento', corpo, true));
+  return res.end(paginaLoja('Aguardando pagamento', corpo, true, produto));
 }
 
 // ---------------------------------------------------------------- painel (arquivo painel.txt ao lado, servido em /painel)
@@ -876,7 +1017,14 @@ const servidor = http.createServer(async (req, res) => {
     // Loja automática
     if (caminho === '/assinar' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(ASSINAR_HTML);
+      // /assinar?produto=responde-avaliacoes mostra a página do outro produto;
+      // sem o parâmetro (ou antifraude) é a página da AntiFraude de sempre.
+      const produtoPagina = produtoValido(url.searchParams.get('produto'));
+      return res.end(produtoPagina === 'responde-avaliacoes' ? ASSINAR_RESPONDE_HTML : ASSINAR_HTML);
+    }
+    if (caminho === '/assinar-responde-avaliacoes' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(ASSINAR_RESPONDE_HTML);
     }
     if (caminho === '/api/assinar' && req.method === 'POST') return rotaAssinar(req, res);
     if (caminho === '/api/mp/webhook' && req.method === 'POST') return rotaWebhookMP(req, res);
