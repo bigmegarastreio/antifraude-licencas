@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Painel de Licenças — AntiFraude 99Food</title>
+<title>Painel de Licenças — Gestão Próspero</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background: #f2f4f7; color: #1c2733; }
@@ -34,6 +34,7 @@
   .selo { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; }
   .selo.ativo { background: #1d9e4b; } .selo.vencendo { background: #e8a100; }
   .selo.vencido, .selo.desativado { background: #c02626; }
+  .selo.produto { background: #42536a; }
   .acoes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
   .acoes button { flex: 1 1 auto; padding: 9px 8px; font-size: 13px; }
   .escondido { display: none !important; }
@@ -44,8 +45,8 @@
 <body>
 <header>
   <button id="btnSair" class="btn-sair escondido">Sair</button>
-  <h1>AntiFraude 99Food — Painel de Licenças</h1>
-  <p>Gestão Próspero · quem usa, quem pagou e quem venceu</p>
+  <h1>Painel de Licenças — Gestão Próspero</h1>
+  <p>AntiFraude 99Food · Responde Avaliações 99Food — quem usa, quem pagou e quem venceu</p>
 </header>
 <main>
   <!-- LOGIN / PRIMEIRO ACESSO -->
@@ -72,6 +73,11 @@
 
     <div class="caixa">
       <h2 style="margin-top:0">Novo cliente</h2>
+      <label for="nProduto">Produto</label>
+      <select id="nProduto">
+        <option value="antifraude">AntiFraude 99Food — Mensal R$ 49,99</option>
+        <option value="responde-avaliacoes">Responde Avaliações 99Food — Mensal R$ 29,99</option>
+      </select>
       <label for="nNome">Nome / loja</label>
       <input id="nNome" placeholder="Ex.: Açaí da Maria">
       <div class="grade2">
@@ -87,6 +93,15 @@
       <div style="height:12px"></div>
       <button id="btnNovo" class="btn-principal">Cadastrar cliente</button>
       <div id="erroNovo" class="erro"></div>
+    </div>
+
+    <div class="caixa">
+      <label for="fProduto" style="margin-top:0">Ver clientes de</label>
+      <select id="fProduto">
+        <option value="">Todos os produtos</option>
+        <option value="antifraude">AntiFraude 99Food</option>
+        <option value="responde-avaliacoes">Responde Avaliações 99Food</option>
+      </select>
     </div>
 
     <div id="listaClientes"></div>
@@ -171,7 +186,9 @@
   }
 
   function carregarClientes() {
-    api('/api/admin/clientes', 'GET').then(function (j) {
+    var filtro = $('fProduto').value;
+    var caminho = '/api/admin/clientes' + (filtro ? '?produto=' + encodeURIComponent(filtro) : '');
+    api(caminho, 'GET').then(function (j) {
       var r = j.resumo || {};
       $('rTotal').textContent = r.total || 0;
       $('rAtivos').textContent = r.ativos || 0;
@@ -194,7 +211,7 @@
     var lista = $('listaClientes');
     lista.innerHTML = '';
     if (!clientes.length) {
-      lista.innerHTML = '<div class="caixa">Nenhum cliente cadastrado ainda. Use o formulário acima para cadastrar o primeiro.</div>';
+      lista.innerHTML = '<div class="caixa">Nenhum cliente neste filtro ainda. Use o formulário acima para cadastrar.</div>';
       return;
     }
     clientes.forEach(function (c) {
@@ -204,7 +221,8 @@
       var origem = c.origem === 'site' ? ' · Assinou pelo site' : '';
       var ultimo = c.ultimoUso ? fmtData(c.ultimoUso) : 'nunca usou';
       div.innerHTML =
-        '<h3>' + escapar(c.nome) + ' <span class="selo ' + c.status + '">' + escapar(c.statusRotulo) + '</span></h3>' +
+        '<h3>' + escapar(c.nome) + ' <span class="selo ' + c.status + '">' + escapar(c.statusRotulo) + '</span>' +
+        ' <span class="selo produto">' + escapar(c.produtoRotulo || c.produto || '') + '</span></h3>' +
         '<p>Usuário: <b>' + escapar(c.usuario) + '</b> · Plano ' + escapar(c.plano) + whats + origem + '</p>' +
         '<p>Vence em: <b>' + fmtDataCurta(c.venceEm) + '</b>' +
         (c.diasRestantes !== null && c.diasRestantes >= 0 ? ' (faltam ' + c.diasRestantes + ' dia(s))' : '') + '</p>' +
@@ -240,22 +258,32 @@
     } else if (acao === 'editar') {
       var nome = prompt('Nome / loja:', c.nome);
       if (nome === null) return;
+      var produto = prompt('Produto — digite exatamente: antifraude OU responde-avaliacoes', c.produto || 'antifraude');
+      if (produto === null) return;
+      produto = produto.trim().toLowerCase();
+      if (produto !== 'antifraude' && produto !== 'responde-avaliacoes') {
+        alert('Produto inválido. Use antifraude ou responde-avaliacoes.');
+        return;
+      }
       var whats = prompt('WhatsApp:', c.whatsapp || '');
       if (whats === null) return;
       var plano = prompt('Plano:', c.plano || 'Mensal');
       if (plano === null) return;
       var senha = prompt('Nova senha (deixe vazio para manter a atual):', '');
       if (senha === null) return;
-      var corpo = { nome: nome, whatsapp: whats, plano: plano };
+      var corpo = { nome: nome, whatsapp: whats, plano: plano, produto: produto };
       if (senha) corpo.senha = senha;
       api('/api/admin/clientes/' + c.id, 'PUT', corpo)
         .then(carregarClientes).catch(function (e) { alert(e.message); });
     }
   }
 
+  $('fProduto').addEventListener('change', function () { carregarClientes(); });
+
   $('btnNovo').addEventListener('click', function () {
     mostrarErro('erroNovo', '');
     var corpo = {
+      produto: $('nProduto').value,
       nome: $('nNome').value.trim(),
       whatsapp: $('nWhats').value.trim(),
       plano: $('nPlano').value.trim() || 'Mensal',
