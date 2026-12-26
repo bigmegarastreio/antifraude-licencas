@@ -9,9 +9,20 @@
  * do campo = "antifraude". A extensão Responde Avaliações envia
  * produto: "responde-avaliacoes" em /api/login e /api/verificar.
  *
- * Node.js usando SOMENTE módulos embutidos (http, crypto, fs, path).
- * Sem npm install. Rode com:  node servidor.js
+ * Node.js usando módulos embutidos (http, crypto, fs, path) e, SOMENTE
+ * quando a variável DATABASE_URL existe, o pacote "pg" (Postgres).
+ * Rode com:  node servidor.js
  * Porta: variável PORT ou 8080.
+ *
+ * Armazenamento (dois modos, mesmo documento { admin, clientes, pedidos }):
+ *   - COM DATABASE_URL: o banco fica no Postgres (Neon, persistente —
+ *     sobrevive a reinício/deploy do Render). O documento inteiro é
+ *     guardado numa tabela de UMA linha (estado, id=1, dados jsonb),
+ *     criado automaticamente na subida, carregado para a memória e
+ *     regravado a cada salvarBanco(). A DATABASE_URL NUNCA vai para log.
+ *   - SEM DATABASE_URL: arquivo dados.json ao lado do servidor (modo de
+ *     sempre — desenvolvimento local e testes). O pacote "pg" nem é
+ *     carregado nesse modo.
  *
  * Rotas:
  *   POST /api/login      {usuario, senha}        -> login do cliente (extensão)
@@ -44,6 +55,8 @@
  * Variáveis de ambiente da loja:
  *   MP_ACCESS_TOKEN  -> Access Token do Mercado Pago do dono (obrigatório p/ cobrar)
  *   BASE_URL         -> endereço público do servidor (ex.: https://antifraude-licencas.onrender.com)
+ *   DATABASE_URL     -> (opcional) conexão do Postgres (Neon). Com ela, o
+ *                       banco fica no Postgres; sem ela, no arquivo dados.json.
  */
 
 const http = require('http');
@@ -54,6 +67,10 @@ const path = require('path');
 
 const PORTA = process.env.PORT || 8090;
 const ARQUIVO_DADOS = path.join(__dirname, 'dados.json');
+// Modo de armazenamento: com DATABASE_URL, Postgres (Neon); sem, arquivo.
+// A URL em si NUNCA é impressa (nem em log, nem em erro).
+const DATABASE_URL = String(process.env.DATABASE_URL || '').trim();
+const MODO_POSTGRES = DATABASE_URL.length > 0;
 
 // ---------------------------------------------------------------- loja automática
 // Preços e prazos ficam AQUI, no servidor — nunca vêm do navegador.
@@ -152,29 +169,121 @@ function chamarMP(metodo, caminhoMP, corpo) {
   });
 }
 
-// ---------------------------------------------------------------- banco (JSON)
+// ---------------------------------------------------------------- banco
+// O banco é UM documento { admin, clientes, pedidos } nos dois modos:
+//  - Postgres (DATABASE_URL presente): o documento fica na tabela
+//    "estado" (uma linha só, id=1, coluna dados jsonb). Na subida ele é
+//    carregado para a memória (bancoMemoria) e cada salvarBanco()
+//    regrava a linha inteira, numa fila para não embaralhar gravações.
+//    Gravação no Postgres é assíncrona por natureza; a fila garante a
+//    ordem e, como cada gravação leva o documento COMPLETO, uma falha
+//    se corrige sozinha na próxima gravação.
+//  - Arquivo (sem DATABASE_URL): dados.json ao lado do servidor,
+//    leitura/gravação síncronas, exatamente como sempre foi.
+let bancoMemoria = null;              // modo Postgres: cópia em memória do banco
+let poolPG = null;                    // modo Postgres: pool de conexões
+let pgCarregado = false;              // true SÓ depois de ler o banco real do Postgres
+let filaGravacaoPG = Promise.resolve(); // gravações no Postgres, em fila
+
+const SQL_CRIAR_TABELA =
+  'CREATE TABLE IF NOT EXISTS estado (' +
+  'id int PRIMARY KEY, dados jsonb NOT NULL, atualizado_em timestamptz NOT NULL DEFAULT now())';
+const SQL_LER_ESTADO = 'SELECT dados FROM estado WHERE id = 1';
+const SQL_GRAVAR_ESTADO =
+  'INSERT INTO estado (id, dados, atualizado_em) VALUES (1, $1::jsonb, now()) ' +
+  'ON CONFLICT (id) DO UPDATE SET dados = EXCLUDED.dados, atualizado_em = now()';
+
 function bancoVazio() {
   return { admin: null, clientes: [], pedidos: [] };
 }
+function normalizarBanco(dados) {
+  if (!dados || typeof dados !== 'object') return bancoVazio();
+  if (!Array.isArray(dados.clientes)) dados.clientes = [];
+  if (!Array.isArray(dados.pedidos)) dados.pedidos = [];
+  // Migração multi-produto: cliente sem produto válido = "antifraude".
+  dados.clientes.forEach((c) => { c.produto = produtoDoCliente(c); });
+  return dados;
+}
 function lerBanco() {
+  if (MODO_POSTGRES) {
+    // No modo Postgres o banco vive em memória (carregado na subida).
+    return bancoMemoria || bancoVazio();
+  }
   try {
     const bruto = fs.readFileSync(ARQUIVO_DADOS, 'utf8');
-    const dados = JSON.parse(bruto);
-    if (!dados || typeof dados !== 'object') return bancoVazio();
-    if (!Array.isArray(dados.clientes)) dados.clientes = [];
-    if (!Array.isArray(dados.pedidos)) dados.pedidos = [];
-    // Migração multi-produto: cliente sem produto válido = "antifraude".
-    dados.clientes.forEach((c) => { c.produto = produtoDoCliente(c); });
-    return dados;
+    return normalizarBanco(JSON.parse(bruto));
   } catch (e) {
     return bancoVazio();
   }
 }
 function salvarBanco(dados) {
+  if (MODO_POSTGRES) {
+    bancoMemoria = dados;
+    agendarGravacaoPG();
+    return;
+  }
   // Escrita segura: grava em arquivo temporário e renomeia por cima.
   const tmp = ARQUIVO_DADOS + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(dados, null, 2), 'utf8');
   fs.renameSync(tmp, ARQUIVO_DADOS);
+}
+// Enfileira a gravação do documento atual no Postgres. Se o banco real
+// NÃO foi carregado na subida (pgCarregado=false), NÃO grava nada —
+// para nunca sobrescrever os dados reais com o banco vazio da memória.
+function agendarGravacaoPG() {
+  if (!pgCarregado || !poolPG || !bancoMemoria) return;
+  const copia = JSON.stringify(bancoMemoria);
+  filaGravacaoPG = filaGravacaoPG
+    .then(() => poolPG.query(SQL_GRAVAR_ESTADO, [copia]))
+    .catch((e) => {
+      console.error('Postgres: falha ao gravar o banco (nova tentativa na próxima gravação):', e.message);
+    });
+}
+// Sobe a conexão com o Postgres (Neon), cria a tabela se faltar e carrega
+// o banco para a memória. Tenta de novo por ~30s (o Neon grátis "dorme"
+// e a primeira conexão pode demorar). Retorna true se carregou o banco
+// real; false se o servidor deve subir degradado (banco vazio em memória
+// e gravações no Postgres DESLIGADAS, para não apagar os dados reais).
+async function carregarBancoDoPostgres() {
+  let Pool;
+  try {
+    Pool = require('pg').Pool; // carregado só neste modo
+  } catch (e) {
+    console.error('Postgres: pacote "pg" não encontrado (rode "npm install"). Servidor sobe SEM gravar no Postgres.');
+    bancoMemoria = bancoVazio();
+    return false;
+  }
+  const ehLocal = /localhost|127\.0\.0\.1/.test(DATABASE_URL);
+  poolPG = new Pool({
+    connectionString: DATABASE_URL,
+    ssl: ehLocal ? false : { rejectUnauthorized: false },
+    max: 2
+  });
+  poolPG.on('error', (e) => console.error('Postgres: erro no pool:', e.message));
+  const TENTATIVAS = 10;
+  for (let tentativa = 1; tentativa <= TENTATIVAS; tentativa++) {
+    try {
+      await poolPG.query(SQL_CRIAR_TABELA);
+      const r = await poolPG.query(SQL_LER_ESTADO);
+      let bruto = r.rows && r.rows.length ? r.rows[0].dados : null;
+      if (typeof bruto === 'string') { try { bruto = JSON.parse(bruto); } catch (e) { bruto = null; } }
+      bancoMemoria = bruto ? normalizarBanco(bruto) : bancoVazio();
+      pgCarregado = true;
+      console.log('Postgres: banco carregado (' + bancoMemoria.clientes.length + ' cliente(s), ' +
+        bancoMemoria.pedidos.length + ' pedido(s)).');
+      // Regrava já normalizado (migração multi-produto persistida).
+      agendarGravacaoPG();
+      return true;
+    } catch (e) {
+      console.error('Postgres: tentativa ' + tentativa + '/' + TENTATIVAS + ' de conectar/carregar falhou: ' + e.message);
+      if (tentativa < TENTATIVAS) await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+  }
+  console.error('Postgres: NÃO foi possível carregar o banco. O servidor sobe com banco vazio ' +
+    'em memória e NÃO grava no Postgres, para não sobrescrever os dados reais.');
+  bancoMemoria = bancoVazio();
+  pgCarregado = false;
+  return false;
 }
 
 // ---------------------------------------------------------------- senhas
@@ -1050,27 +1159,42 @@ const servidor = http.createServer(async (req, res) => {
   }
 });
 
-// Migração multi-produto na subida: grava "antifraude" nos clientes
-// antigos que ainda não têm o campo produto (uma vez só).
-(function migrarProdutosNaSubida() {
+// ---------------------------------------------------------------- subida
+// Migração multi-produto: clientes antigos sem o campo produto viram
+// "antifraude". Hoje a normalização de lerBanco() já faz isso em toda
+// leitura; aqui fica a conferência explícita na subida (e a gravação,
+// quando o modo permite), nos dois modos de armazenamento.
+function migrarProdutosNaSubida() {
   try {
-    if (!fs.existsSync(ARQUIVO_DADOS)) return;
-    const bruto = JSON.parse(fs.readFileSync(ARQUIVO_DADOS, 'utf8'));
-    if (!bruto || !Array.isArray(bruto.clientes)) return;
+    const banco = lerBanco();
+    if (!Array.isArray(banco.clientes)) return;
     let mudou = false;
-    bruto.clientes.forEach((c) => {
+    banco.clientes.forEach((c) => {
       if (!produtoValido(c.produto)) { c.produto = PRODUTO_PADRAO; mudou = true; }
     });
     if (mudou) {
-      salvarBanco(bruto);
+      salvarBanco(banco);
       console.log('Migração multi-produto: clientes antigos marcados como "' + PRODUTO_PADRAO + '".');
     }
   } catch (e) {
     console.error('Migração multi-produto falhou (segue sem travar):', e.message);
   }
-})();
+}
 
-servidor.listen(PORTA, () => {
-  console.log('Servidor de Licenças da Gestão Próspero (AntiFraude + Responde Avaliações) rodando em http://localhost:' + PORTA);
-  console.log('Painel do administrador: http://localhost:' + PORTA + '/painel');
-});
+async function iniciar() {
+  if (MODO_POSTGRES) {
+    // O servidor só começa a atender DEPOIS que o banco foi carregado
+    // do Postgres (ou das tentativas se esgotarem, no modo degradado).
+    await carregarBancoDoPostgres();
+  }
+  migrarProdutosNaSubida();
+  servidor.listen(PORTA, () => {
+    console.log('Servidor de Licenças da Gestão Próspero (AntiFraude + Responde Avaliações) rodando em http://localhost:' + PORTA);
+    console.log('Painel do administrador: http://localhost:' + PORTA + '/painel');
+    console.log('Armazenamento: ' + (MODO_POSTGRES
+      ? (pgCarregado ? 'Postgres (persistente)' : 'Postgres INACESSÍVEL — degradado, sem gravar')
+      : 'arquivo dados.json (local)'));
+  });
+}
+
+iniciar();
