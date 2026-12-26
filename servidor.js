@@ -1,6 +1,14 @@
 'use strict';
 /*
- * Servidor de Licenças — AntiFraude 99Food
+ * Servidor de Licenças — Gestão Próspero (multi-produto)
+ * Produtos: "antifraude" (AntiFraude 99Food) e "responde-avaliacoes"
+ * (Responde Avaliações 99Food). Cada cliente/licença é de UM produto:
+ * a licença de um NÃO libera o outro. Clientes antigos sem o campo
+ * "produto" são tratados (e migrados na subida) como "antifraude".
+ * A extensão AntiFraude NÃO envia "produto" nas chamadas — ausência
+ * do campo = "antifraude". A extensão Responde Avaliações envia
+ * produto: "responde-avaliacoes" em /api/login e /api/verificar.
+ *
  * Node.js usando SOMENTE módulos embutidos (http, crypto, fs, path).
  * Sem npm install. Rode com:  node servidor.js
  * Porta: variável PORT ou 8080.
@@ -50,6 +58,33 @@ const PLANOS = {
 };
 const LINK_DOWNLOAD = 'https://github.com/bigmegarastreio/antifraude-licencas/raw/main/antifraude-cliente-1.5.4.zip';
 const WHATS_SUPORTE = 'https://wa.me/5511965527340';
+
+// ---------------------------------------------------------------- produtos
+// Catálogo de produtos vendidos pela Gestão Próspero. O preço do plano
+// Mensal de cada produto fica registrado AQUI (definido pelo Leonardo):
+//   antifraude          -> Mensal R$ 49,99 / 30 dias (loja automática ativa)
+//   responde-avaliacoes -> Mensal R$ 29,99 / 30 dias (só cadastro manual
+//                          no painel por enquanto — a loja automática
+//                          atual é exclusiva da AntiFraude)
+const PRODUTOS = {
+  'antifraude': { rotulo: 'AntiFraude 99Food', planoMensal: { rotulo: 'Mensal', preco: 49.99, dias: 30 } },
+  'responde-avaliacoes': { rotulo: 'Responde Avaliações 99Food', planoMensal: { rotulo: 'Mensal', preco: 29.99, dias: 30 } }
+};
+const PRODUTO_PADRAO = 'antifraude';
+function produtoValido(p) {
+  const chave = String(p || '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(PRODUTOS, chave) ? chave : null;
+}
+function produtoDoCliente(cliente) {
+  return produtoValido(cliente && cliente.produto) || PRODUTO_PADRAO;
+}
+function produtoDaRequisicao(corpo) {
+  // Sem "produto" no corpo (extensão AntiFraude) = antifraude.
+  return produtoValido(corpo && corpo.produto) || PRODUTO_PADRAO;
+}
+function rotuloProduto(chave) {
+  return (PRODUTOS[chave] || PRODUTOS[PRODUTO_PADRAO]).rotulo;
+}
 
 function mpToken() {
   return String(process.env.MP_ACCESS_TOKEN || '').trim();
@@ -105,6 +140,8 @@ function lerBanco() {
     if (!dados || typeof dados !== 'object') return bancoVazio();
     if (!Array.isArray(dados.clientes)) dados.clientes = [];
     if (!Array.isArray(dados.pedidos)) dados.pedidos = [];
+    // Migração multi-produto: cliente sem produto válido = "antifraude".
+    dados.clientes.forEach((c) => { c.produto = produtoDoCliente(c); });
     return dados;
   } catch (e) {
     return bancoVazio();
@@ -135,7 +172,7 @@ function conferirSenha(senha, salt, hash) {
 }
 
 // ---------------------------------------------------------------- sessões (memória)
-const sessoesCliente = new Map(); // token -> {clienteId, expiraEm}
+const sessoesCliente = new Map(); // token -> {clienteId, produto, expiraEm}
 const sessoesAdmin = new Map();   // token -> {expiraEm}
 const DURACAO_CLIENTE_MS = 12 * 60 * 60 * 1000;      // 12 horas
 const DURACAO_ADMIN_MS = 12 * 60 * 60 * 1000;        // 12 horas
@@ -171,11 +208,14 @@ function statusDoCliente(cliente) {
 function clientePublico(cliente) {
   const status = statusDoCliente(cliente);
   const usos = Array.isArray(cliente.usos) ? cliente.usos : [];
+  const produto = produtoDoCliente(cliente);
   return {
     id: cliente.id,
     nome: cliente.nome,
     whatsapp: cliente.whatsapp || '',
     usuario: cliente.usuario,
+    produto,
+    produtoRotulo: rotuloProduto(produto),
     plano: cliente.plano || 'Mensal',
     origem: cliente.origem || 'manual',
     criadoEm: cliente.criadoEm,
@@ -237,8 +277,11 @@ async function rotaLogin(req, res) {
   const corpo = await lerCorpo(req);
   const usuario = String(corpo.usuario || '').trim();
   const senha = String(corpo.senha || '');
+  const produto = produtoDaRequisicao(corpo);
   const banco = lerBanco();
-  const cliente = banco.clientes.find((c) => c.usuario === usuario);
+  // A licença vale só para o produto dela: procura o cliente DENTRO do
+  // produto pedido (o mesmo usuário pode existir nos dois produtos).
+  const cliente = banco.clientes.find((c) => c.usuario === usuario && produtoDoCliente(c) === produto);
   if (!cliente || !conferirSenha(senha, cliente.salt, cliente.hash)) {
     return enviarJSON(res, 401, { ok: false, ativo: false, motivo: 'Usuário ou senha incorretos.' });
   }
@@ -250,9 +293,9 @@ async function rotaLogin(req, res) {
     return enviarJSON(res, 403, { ok: false, ativo: false, motivo: 'Mensalidade vencida em ' + formatarData(cliente.venceEm) + '. Renove para voltar a usar.' });
   }
   const token = novoToken();
-  sessoesCliente.set(token, { clienteId: cliente.id, expiraEm: Date.now() + DURACAO_CLIENTE_MS });
+  sessoesCliente.set(token, { clienteId: cliente.id, produto, expiraEm: Date.now() + DURACAO_CLIENTE_MS });
   enviarJSON(res, 200, {
-    ok: true, ativo: true, token,
+    ok: true, ativo: true, token, produto,
     nome: cliente.nome, plano: cliente.plano || 'Mensal',
     venceEm: cliente.venceEm, statusRotulo: status.rotulo
   });
@@ -260,6 +303,7 @@ async function rotaLogin(req, res) {
 
 async function rotaVerificar(req, res) {
   const corpo = await lerCorpo(req);
+  const produto = produtoDaRequisicao(corpo);
   const sessao = sessaoClienteValida(corpo.token);
   if (!sessao) {
     return enviarJSON(res, 200, { ativo: false, motivo: 'Sessão expirada. Entre de novo na extensão.' });
@@ -269,6 +313,15 @@ async function rotaVerificar(req, res) {
   if (!cliente) {
     return enviarJSON(res, 200, { ativo: false, motivo: 'Conta não encontrada. Fale com a Gestão Próspero.' });
   }
+  // Trava por produto: a sessão e a licença precisam ser do produto pedido.
+  if ((sessao.produto && sessao.produto !== produto) || produtoDoCliente(cliente) !== produto) {
+    return enviarJSON(res, 200, {
+      ativo: false,
+      motivo: 'Esta licença é do produto ' + rotuloProduto(produtoDoCliente(cliente)) +
+        ' e não libera o ' + rotuloProduto(produto) + '. Fale com a Gestão Próspero.',
+      venceEm: cliente.venceEm
+    });
+  }
   const status = statusDoCliente(cliente);
   if (status.codigo === 'desativado') {
     return enviarJSON(res, 200, { ativo: false, motivo: 'Licença desativada. Fale com a Gestão Próspero para regularizar.', venceEm: cliente.venceEm });
@@ -276,7 +329,7 @@ async function rotaVerificar(req, res) {
   if (status.codigo === 'vencido') {
     return enviarJSON(res, 200, { ativo: false, motivo: 'Mensalidade vencida em ' + formatarData(cliente.venceEm) + '. Renove para voltar a usar.', venceEm: cliente.venceEm });
   }
-  enviarJSON(res, 200, { ativo: true, motivo: status.rotulo, venceEm: cliente.venceEm, plano: cliente.plano || 'Mensal', nome: cliente.nome });
+  enviarJSON(res, 200, { ativo: true, motivo: status.rotulo, venceEm: cliente.venceEm, plano: cliente.plano || 'Mensal', nome: cliente.nome, produto: produtoDoCliente(cliente) });
 }
 
 async function rotaUso(req, res) {
@@ -291,6 +344,7 @@ async function rotaUso(req, res) {
   if (!Array.isArray(cliente.usos)) cliente.usos = [];
   cliente.usos.push({
     em: new Date().toISOString(),
+    produto: produtoDoCliente(cliente),
     loja: String(corpo.loja || 'Loja não informada').slice(0, 120),
     entrou: Number(corpo.entrou) || 0,
     recusou: Number(corpo.recusou) || 0
@@ -348,15 +402,28 @@ async function rotaAdminLogin(req, res) {
 async function rotaAdminClientesListar(req, res) {
   if (!exigirAdmin(req, res)) return;
   const banco = lerBanco();
-  const clientes = banco.clientes.map(clientePublico);
+  const url = new URL(req.url, 'http://localhost');
+  const filtroProduto = produtoValido(url.searchParams.get('produto'));
+  const todos = banco.clientes.map(clientePublico);
+  const clientes = filtroProduto ? todos.filter((c) => c.produto === filtroProduto) : todos;
   const resumo = {
-    total: clientes.length,
-    ativos: clientes.filter((c) => c.status === 'ativo' || c.status === 'vencendo').length,
-    vencendo7: clientes.filter((c) => c.status === 'vencendo').length,
-    vencidos: clientes.filter((c) => c.status === 'vencido').length,
-    desativados: clientes.filter((c) => c.status === 'desativado').length
+    total: todos.length,
+    ativos: todos.filter((c) => c.status === 'ativo' || c.status === 'vencendo').length,
+    vencendo7: todos.filter((c) => c.status === 'vencendo').length,
+    vencidos: todos.filter((c) => c.status === 'vencido').length,
+    desativados: todos.filter((c) => c.status === 'desativado').length,
+    porProduto: Object.keys(PRODUTOS).map((chave) => ({
+      produto: chave,
+      rotulo: PRODUTOS[chave].rotulo,
+      total: todos.filter((c) => c.produto === chave).length
+    }))
   };
-  enviarJSON(res, 200, { ok: true, clientes, resumo });
+  const produtos = Object.keys(PRODUTOS).map((chave) => ({
+    produto: chave,
+    rotulo: PRODUTOS[chave].rotulo,
+    planoMensal: PRODUTOS[chave].planoMensal
+  }));
+  enviarJSON(res, 200, { ok: true, clientes, resumo, produtos, filtroProduto: filtroProduto || null });
 }
 
 async function rotaAdminClienteCriar(req, res) {
@@ -365,13 +432,15 @@ async function rotaAdminClienteCriar(req, res) {
   const nome = String(corpo.nome || '').trim();
   const usuario = String(corpo.usuario || '').trim();
   const senha = String(corpo.senha || '');
+  const produto = produtoValido(corpo.produto) || PRODUTO_PADRAO;
   const dias = Math.max(1, parseInt(corpo.dias, 10) || 30);
   if (!nome) return enviarJSON(res, 400, { ok: false, erro: 'Informe o nome do cliente.' });
   if (usuario.length < 3) return enviarJSON(res, 400, { ok: false, erro: 'Usuário precisa de ao menos 3 caracteres.' });
   if (senha.length < 4) return enviarJSON(res, 400, { ok: false, erro: 'Senha precisa de ao menos 4 caracteres.' });
   const banco = lerBanco();
-  if (banco.clientes.some((c) => c.usuario === usuario)) {
-    return enviarJSON(res, 409, { ok: false, erro: 'Já existe um cliente com esse usuário. Escolha outro.' });
+  // Usuário é único DENTRO do produto (o mesmo usuário pode ter os dois produtos).
+  if (banco.clientes.some((c) => c.usuario === usuario && produtoDoCliente(c) === produto)) {
+    return enviarJSON(res, 409, { ok: false, erro: 'Já existe um cliente com esse usuário no produto ' + rotuloProduto(produto) + '. Escolha outro.' });
   }
   const { salt, hash } = gerarHash(senha);
   const agora = new Date();
@@ -380,6 +449,7 @@ async function rotaAdminClienteCriar(req, res) {
     nome,
     whatsapp: String(corpo.whatsapp || '').trim(),
     usuario,
+    produto,
     salt, hash,
     plano: String(corpo.plano || 'Mensal').trim() || 'Mensal',
     origem: 'manual',
@@ -402,6 +472,17 @@ async function rotaAdminClienteEditar(req, res, id) {
   if (corpo.nome !== undefined) cliente.nome = String(corpo.nome).trim() || cliente.nome;
   if (corpo.whatsapp !== undefined) cliente.whatsapp = String(corpo.whatsapp).trim();
   if (corpo.plano !== undefined) cliente.plano = String(corpo.plano).trim() || cliente.plano;
+  if (corpo.produto !== undefined) {
+    const novoProduto = produtoValido(corpo.produto);
+    if (!novoProduto) {
+      return enviarJSON(res, 400, { ok: false, erro: 'Produto inválido. Use "antifraude" ou "responde-avaliacoes".' });
+    }
+    if (novoProduto !== produtoDoCliente(cliente) &&
+        banco.clientes.some((c) => c.id !== cliente.id && c.usuario === cliente.usuario && produtoDoCliente(c) === novoProduto)) {
+      return enviarJSON(res, 409, { ok: false, erro: 'Já existe um cliente com esse usuário no produto ' + rotuloProduto(novoProduto) + '.' });
+    }
+    cliente.produto = novoProduto;
+  }
   if (corpo.venceEm) {
     const d = new Date(corpo.venceEm);
     if (!isNaN(d.getTime())) cliente.venceEm = d.toISOString();
@@ -409,8 +490,8 @@ async function rotaAdminClienteEditar(req, res, id) {
   if (corpo.usuario !== undefined) {
     const novoUsuario = String(corpo.usuario).trim();
     if (novoUsuario.length >= 3 && novoUsuario !== cliente.usuario) {
-      if (banco.clientes.some((c) => c.usuario === novoUsuario)) {
-        return enviarJSON(res, 409, { ok: false, erro: 'Já existe um cliente com esse usuário.' });
+      if (banco.clientes.some((c) => c.id !== cliente.id && c.usuario === novoUsuario && produtoDoCliente(c) === produtoDoCliente(cliente))) {
+        return enviarJSON(res, 409, { ok: false, erro: 'Já existe um cliente com esse usuário neste produto.' });
       }
       cliente.usuario = novoUsuario;
     }
@@ -597,7 +678,7 @@ async function rotaAssinar(req, res) {
     return enviarJSON(res, 503, { ok: false, erro: 'Pagamento ainda não configurado. Fale com a Gestão Próspero no WhatsApp para assinar.' });
   }
   const banco = lerBanco();
-  if (banco.clientes.some((c) => String(c.usuario).toLowerCase() === email)) {
+  if (banco.clientes.some((c) => String(c.usuario).toLowerCase() === email && produtoDoCliente(c) === 'antifraude')) {
     return enviarJSON(res, 409, { ok: false, erro: 'Este e-mail já está cadastrado. Se você já é cliente, fale com a Gestão Próspero para renovar.' });
   }
   const agora = new Date();
@@ -651,6 +732,7 @@ async function rotaAssinar(req, res) {
     nome,
     whatsapp,
     usuario: email,
+    produto: 'antifraude', // a loja automática atual é só da AntiFraude
     salt, hash,
     plano: plano.rotulo,
     origem: 'site',
@@ -820,7 +902,27 @@ const servidor = http.createServer(async (req, res) => {
   }
 });
 
+// Migração multi-produto na subida: grava "antifraude" nos clientes
+// antigos que ainda não têm o campo produto (uma vez só).
+(function migrarProdutosNaSubida() {
+  try {
+    if (!fs.existsSync(ARQUIVO_DADOS)) return;
+    const bruto = JSON.parse(fs.readFileSync(ARQUIVO_DADOS, 'utf8'));
+    if (!bruto || !Array.isArray(bruto.clientes)) return;
+    let mudou = false;
+    bruto.clientes.forEach((c) => {
+      if (!produtoValido(c.produto)) { c.produto = PRODUTO_PADRAO; mudou = true; }
+    });
+    if (mudou) {
+      salvarBanco(bruto);
+      console.log('Migração multi-produto: clientes antigos marcados como "' + PRODUTO_PADRAO + '".');
+    }
+  } catch (e) {
+    console.error('Migração multi-produto falhou (segue sem travar):', e.message);
+  }
+})();
+
 servidor.listen(PORTA, () => {
-  console.log('Servidor de Licenças do AntiFraude 99Food rodando em http://localhost:' + PORTA);
+  console.log('Servidor de Licenças da Gestão Próspero (AntiFraude + Responde Avaliações) rodando em http://localhost:' + PORTA);
   console.log('Painel do administrador: http://localhost:' + PORTA + '/painel');
 });
